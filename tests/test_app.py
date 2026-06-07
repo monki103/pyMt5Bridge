@@ -28,7 +28,11 @@ class FakeMT5:
     def __init__(self):
         self.initialized = False
         self.sent = []
+        self.order_send_call_shapes = []
+        self.order_check_requests = []
+        self.order_check_call_shapes = []
         self.selected = {}
+        self.error = (0, "ok")
 
     def initialize(self, **kwargs):
         self.initialized = kwargs
@@ -38,7 +42,7 @@ class FakeMT5:
         return None
 
     def last_error(self):
-        return (0, "ok")
+        return self.error
 
     def terminal_info(self):
         return SimpleNamespace(connected=True, trade_allowed=True, name="MetaTrader 5", build=5000)
@@ -96,6 +100,11 @@ class FakeMT5:
         return [SimpleNamespace(time=1716192000, bid=1.1, ask=1.1002, last=0.0, volume=0, flags=flags, time_msc=1716192000000, volume_real=0.0)]
 
     def copy_ticks_range(self, symbol, date_from, date_to, flags):
+        if symbol == "MANYTICKS":
+            return [
+                SimpleNamespace(time=1716192000 + i, bid=1.1, ask=1.1002, last=0.0, volume=0, flags=flags, time_msc=1716192000000 + i, volume_real=0.0)
+                for i in range(3)
+            ]
         return self.copy_ticks_from(symbol, date_from, 1, flags)
 
     def symbols_total(self):
@@ -136,6 +145,9 @@ class FakeMT5:
         return True
 
     def market_book_get(self, symbol):
+        if symbol == "NO_DOM":
+            self.error = (-2, "Terminal: Invalid params")
+            return None
         return [SimpleNamespace(type=0, price=1.1, volume=1, volume_dbl=1.0)]
 
     def market_book_release(self, symbol):
@@ -147,10 +159,15 @@ class FakeMT5:
     def order_calc_profit(self, action, symbol, volume, price_open, price_close):
         return 1.25
 
-    def order_check(self, request):
+    def order_check(self, *args, **kwargs):
+        request = kwargs["request"] if "request" in kwargs else args[0]
+        self.order_check_requests.append(request)
+        self.order_check_call_shapes.append({"args": len(args), "kwargs": sorted(kwargs)})
         return SimpleNamespace(retcode=0, comment="checked")
 
-    def order_send(self, request):
+    def order_send(self, *args, **kwargs):
+        request = kwargs["request"] if "request" in kwargs else args[0]
+        self.order_send_call_shapes.append({"args": len(args), "kwargs": sorted(kwargs)})
         self.sent.append(request)
         return SimpleNamespace(retcode=10009, order=42, comment="done", price=request.get("price", 0.0), volume=request.get("volume", 0.0))
 
@@ -204,6 +221,62 @@ def test_sdk_bridge_endpoints(monkeypatch):
     assert test_client.get("/rates/from_pos", params={"symbol": "EURUSD", "timeframe": "H1", "count": 1}).json()["rates"][0]["close"] == 1.1
     assert test_client.get("/ticks/from", params={"symbol": "EURUSD", "date_from": "2024-01-01T00:00:00", "count": 1}).json()["ticks"][0]["ask"] == 1.1002
     assert test_client.post("/order/check", json={"symbol": "EURUSD"}).json()["comment"] == "checked"
+
+
+def test_ticks_range_rejects_large_windows(monkeypatch):
+    test_client, _ = next(client(monkeypatch))
+
+    response = test_client.get("/ticks/range", params={
+        "symbol": "EURUSD",
+        "date_from": "2026-06-01T00:00:00Z",
+        "date_to": "2026-06-02T00:00:01Z",
+    })
+
+    assert response.status_code == 413
+    assert "split /ticks/range" in response.json()["detail"]
+
+
+def test_ticks_range_limit_truncates_response(monkeypatch):
+    test_client, _ = next(client(monkeypatch))
+
+    response = test_client.get("/ticks/range", params={
+        "symbol": "MANYTICKS",
+        "date_from": "2026-06-05T23:55:00Z",
+        "date_to": "2026-06-05T23:58:30Z",
+        "limit": 2,
+    })
+
+    body = response.json()
+    assert response.status_code == 200
+    assert body["count"] == 3
+    assert body["returned"] == 2
+    assert body["truncated"] is True
+    assert len(body["ticks"]) == 2
+
+
+def test_raw_order_wrappers_use_keyword_request(monkeypatch):
+    test_client, fake = next(client(monkeypatch))
+
+    check = test_client.post("/order/check", json={"request": {"symbol": "EURUSD", "volume": 0.01}})
+    send = test_client.post("/order/send", json={"symbol": "EURUSD", "price": 1.2, "volume": 0.01})
+
+    assert check.status_code == 200
+    assert send.status_code == 200
+    assert fake.order_check_requests[-1] == {"symbol": "EURUSD", "volume": 0.01}
+    assert fake.order_check_call_shapes[-1] == {"args": 0, "kwargs": ["request"]}
+    assert fake.sent[-1]["symbol"] == "EURUSD"
+    assert fake.order_send_call_shapes[-1] == {"args": 0, "kwargs": ["request"]}
+
+
+def test_market_book_unsupported_is_explicit_422(monkeypatch):
+    test_client, _ = next(client(monkeypatch))
+
+    response = test_client.get("/market_book/NO_DOM")
+
+    assert response.status_code == 422
+    body = response.json()["detail"]
+    assert body["symbol"] == "NO_DOM"
+    assert body["last_error"] == [-2, "Terminal: Invalid params"]
 
 
 def test_generic_sdk_call(monkeypatch):

@@ -13,6 +13,9 @@ from .preflight import PreflightError, initialize_terminal, mt5_module, shutdown
 
 app = FastAPI(title="pyMt5Bridge", version="0.1.0")
 _MT5_LOCK = threading.RLock()
+MAX_TICKS_FROM_COUNT = 100_000
+MAX_TICK_RANGE_SECONDS = 3_600
+DEFAULT_TICK_RANGE_LIMIT = 50_000
 
 
 class ModifyRequest(BaseModel):
@@ -179,6 +182,19 @@ def parse_order_type(order_type: int | str) -> int:
 
 def compact_kwargs(**kwargs: Any) -> dict[str, Any]:
     return {key: value for key, value in kwargs.items() if value is not None}
+
+
+def utc_datetime(value: dt.datetime) -> dt.datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=dt.timezone.utc)
+    return value.astimezone(dt.timezone.utc)
+
+
+def order_request(payload: dict[str, Any]) -> dict[str, Any]:
+    request = payload.get("request")
+    if isinstance(request, dict) and set(payload) == {"request"}:
+        return request
+    return payload
 
 
 def sdk_callable_names() -> list[str]:
@@ -541,18 +557,51 @@ def get_rates_range(symbol: str, timeframe: str, date_from: dt.datetime, date_to
 
 @app.get("/ticks/from")
 def get_ticks_from(symbol: str, date_from: dt.datetime, count: int = 100, flags: str | int = "ALL") -> dict[str, Any]:
-    ticks = mt5_call("copy_ticks_from", symbol, date_from, count, parse_tick_flags(flags))
+    if count < 1 or count > MAX_TICKS_FROM_COUNT:
+        raise HTTPException(status_code=400, detail=f"count must be in 1..{MAX_TICKS_FROM_COUNT}")
+    ticks = mt5_call("copy_ticks_from", symbol, utc_datetime(date_from), count, parse_tick_flags(flags))
     if ticks is None:
         raise HTTPException(status_code=500, detail=str(last_error()))
-    return {"symbol": symbol, "ticks": serialize(ticks)}
+    return {"symbol": symbol, "count": len(ticks), "ticks": serialize(ticks)}
 
 
 @app.get("/ticks/range")
-def get_ticks_range(symbol: str, date_from: dt.datetime, date_to: dt.datetime, flags: str | int = "ALL") -> dict[str, Any]:
-    ticks = mt5_call("copy_ticks_range", symbol, date_from, date_to, parse_tick_flags(flags))
+def get_ticks_range(
+    symbol: str,
+    date_from: dt.datetime,
+    date_to: dt.datetime,
+    flags: str | int = "ALL",
+    limit: int = DEFAULT_TICK_RANGE_LIMIT,
+) -> dict[str, Any]:
+    if limit < 1 or limit > MAX_TICKS_FROM_COUNT:
+        raise HTTPException(status_code=400, detail=f"limit must be in 1..{MAX_TICKS_FROM_COUNT}")
+    date_from_utc = utc_datetime(date_from)
+    date_to_utc = utc_datetime(date_to)
+    if date_to_utc <= date_from_utc:
+        raise HTTPException(status_code=400, detail="date_to must be after date_from")
+    span_seconds = (date_to_utc - date_from_utc).total_seconds()
+    if span_seconds > MAX_TICK_RANGE_SECONDS:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"tick range too large: maximum span is {MAX_TICK_RANGE_SECONDS} seconds; "
+                "use /ticks/from with count or split /ticks/range into smaller windows"
+            ),
+        )
+
+    ticks = mt5_call("copy_ticks_range", symbol, date_from_utc, date_to_utc, parse_tick_flags(flags))
     if ticks is None:
         raise HTTPException(status_code=500, detail=str(last_error()))
-    return {"symbol": symbol, "ticks": serialize(ticks)}
+    total = len(ticks)
+    returned_ticks = ticks[:limit] if total > limit else ticks
+    return {
+        "symbol": symbol,
+        "count": total,
+        "returned": len(returned_ticks),
+        "limit": limit,
+        "truncated": total > limit,
+        "ticks": serialize(returned_ticks),
+    }
 
 
 @app.get("/positions/total")
@@ -640,7 +689,14 @@ def market_book_add(symbol: str, body: MarketBookAddRequest | None = None) -> di
 def market_book_get(symbol: str) -> list[dict[str, Any]]:
     book = mt5_call("market_book_get", symbol)
     if book is None:
-        raise HTTPException(status_code=500, detail=str(last_error()))
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "symbol": symbol,
+                "message": "market book is unavailable for this symbol or broker",
+                "last_error": last_error(),
+            },
+        )
     return [as_dict(item) for item in book]
 
 
@@ -652,7 +708,7 @@ def market_book_release(symbol: str) -> dict[str, Any]:
 
 @app.post("/order/send")
 def send_order(request: dict[str, Any]) -> dict[str, Any]:
-    result = mt5_call("order_send", request)
+    result = mt5_call("order_send", request=order_request(request))
     if result is None:
         raise HTTPException(status_code=500, detail=str(last_error()))
     return as_dict(result)
@@ -660,7 +716,7 @@ def send_order(request: dict[str, Any]) -> dict[str, Any]:
 
 @app.post("/order/check")
 def check_order(request: dict[str, Any]) -> dict[str, Any]:
-    result = mt5_call("order_check", request)
+    result = mt5_call("order_check", request=order_request(request))
     if result is None:
         raise HTTPException(status_code=500, detail=str(last_error()))
     return as_dict(result)
