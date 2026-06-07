@@ -21,10 +21,14 @@ class FakeMT5:
     TRADE_ACTION_DEAL = 10
     TRADE_ACTION_SLTP = 11
     ORDER_TIME_GTC = 20
+    COPY_TICKS_ALL = 0
+    COPY_TICKS_INFO = 1
+    COPY_TICKS_TRADE = 2
 
     def __init__(self):
         self.initialized = False
         self.sent = []
+        self.selected = {}
 
     def initialize(self, **kwargs):
         self.initialized = kwargs
@@ -65,6 +69,8 @@ class FakeMT5:
         if symbol == "NOPE":
             return None
         return SimpleNamespace(
+            name=symbol,
+            visible=self.selected.get(symbol, False),
             volume_min=0.01,
             volume_max=500.0,
             volume_step=0.01,
@@ -80,11 +86,69 @@ class FakeMT5:
     def copy_rates_from_pos(self, symbol, timeframe, start, n):
         return [{"time": 1, "open": 1.0, "high": 1.2, "low": 0.9, "close": 1.1, "tick_volume": 10, "spread": 1}]
 
+    def copy_rates_from(self, symbol, timeframe, date_from, count):
+        return self.copy_rates_from_pos(symbol, timeframe, 0, count)
+
+    def copy_rates_range(self, symbol, timeframe, date_from, date_to):
+        return self.copy_rates_from_pos(symbol, timeframe, 0, 1)
+
+    def copy_ticks_from(self, symbol, date_from, count, flags):
+        return [SimpleNamespace(time=1716192000, bid=1.1, ask=1.1002, last=0.0, volume=0, flags=flags, time_msc=1716192000000, volume_real=0.0)]
+
+    def copy_ticks_range(self, symbol, date_from, date_to, flags):
+        return self.copy_ticks_from(symbol, date_from, 1, flags)
+
+    def symbols_total(self):
+        return 2
+
+    def symbols_get(self, group=None):
+        return [self.symbol_info("EURUSD"), self.symbol_info("GBPUSD")]
+
+    def symbol_select(self, symbol, select):
+        self.selected[symbol] = select
+        return True
+
+    def positions_total(self):
+        return 0
+
     def positions_get(self, **kwargs):
         return []
 
+    def orders_total(self):
+        return 0
+
+    def orders_get(self, **kwargs):
+        return []
+
+    def history_orders_total(self, date_from, date_to):
+        return 0
+
+    def history_orders_get(self, *args, **kwargs):
+        return []
+
+    def history_deals_total(self, date_from, date_to):
+        return 0
+
+    def history_deals_get(self, *args, **kwargs):
+        return []
+
+    def market_book_add(self, symbol):
+        return True
+
+    def market_book_get(self, symbol):
+        return [SimpleNamespace(type=0, price=1.1, volume=1, volume_dbl=1.0)]
+
+    def market_book_release(self, symbol):
+        return True
+
     def order_calc_margin(self, action, symbol, volume, open_price):
         return 12.5
+
+    def order_calc_profit(self, action, symbol, volume, price_open, price_close):
+        return 1.25
+
+    def order_check(self, request):
+        return SimpleNamespace(retcode=0, comment="checked")
 
     def order_send(self, request):
         self.sent.append(request)
@@ -131,3 +195,23 @@ def test_place_order(monkeypatch):
     assert response.json()["ticket"] == 42
     assert fake.sent[0]["symbol"] == "EURUSD"
 
+
+def test_sdk_bridge_endpoints(monkeypatch):
+    test_client, _ = next(client(monkeypatch))
+
+    assert test_client.get("/symbols/total").json()["total"] == 2
+    assert test_client.post("/symbol/EURUSD/select", json={"select": True}).json()["visible"] is True
+    assert test_client.get("/rates/from_pos", params={"symbol": "EURUSD", "timeframe": "H1", "count": 1}).json()["rates"][0]["close"] == 1.1
+    assert test_client.get("/ticks/from", params={"symbol": "EURUSD", "date_from": "2024-01-01T00:00:00", "count": 1}).json()["ticks"][0]["ask"] == 1.1002
+    assert test_client.post("/order/check", json={"symbol": "EURUSD"}).json()["comment"] == "checked"
+
+
+def test_generic_sdk_call(monkeypatch):
+    test_client, _ = next(client(monkeypatch))
+
+    functions = test_client.get("/sdk/functions").json()
+    assert "symbol_select" in functions
+    response = test_client.post("/sdk/call/symbol_select", json={"args": ["EURUSD", True]})
+
+    assert response.status_code == 200
+    assert response.json()["result"] is True
