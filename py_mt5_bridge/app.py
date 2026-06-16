@@ -120,11 +120,8 @@ def serialize(value: Any) -> Any:
         return value
     if isinstance(value, dt.datetime | dt.date | dt.time):
         return value.isoformat()
-    if hasattr(value, "item") and callable(value.item):
-        try:
-            return serialize(value.item())
-        except Exception:
-            pass
+    # 結構化陣列（如 copy_rates_*）須先於 .item() 判定：size-1 陣列的 .item()
+    # 會回傳扁平 tuple、丟失欄位名，使下游收到 [time, open, ...] 而非 [{...}]。
     dtype = getattr(value, "dtype", None)
     dtype_names = getattr(dtype, "names", None)
     if dtype_names:
@@ -132,6 +129,11 @@ def serialize(value: Any) -> Any:
             {name: serialize(row[name]) for name in dtype_names}
             for row in value
         ]
+    if hasattr(value, "item") and callable(value.item):
+        try:
+            return serialize(value.item())
+        except Exception:
+            pass
     if hasattr(value, "_asdict"):
         return {key: serialize(item) for key, item in value._asdict().items()}
     if isinstance(value, dict):

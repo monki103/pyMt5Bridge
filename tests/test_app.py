@@ -288,3 +288,49 @@ def test_generic_sdk_call(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["result"] is True
+
+
+class _FakeRecord:
+    """模擬 numpy structured-array 的單筆 record：支援 record[name]。"""
+
+    def __init__(self, data):
+        self._data = data
+
+    def __getitem__(self, name):
+        return self._data[name]
+
+
+class _FakeStructArray:
+    """模擬 numpy structured array：有 dtype.names、可迭代出 record，
+    且 size-1 時 .item() 會回傳『扁平 tuple』——重現舊序列化順序錯誤。"""
+
+    def __init__(self, records, names):
+        self._records = [_FakeRecord(r) for r in records]
+        self.dtype = SimpleNamespace(names=names)
+
+    def __iter__(self):
+        return iter(self._records)
+
+    def item(self):
+        if len(self._records) == 1:
+            return tuple(self._records[0]._data.values())
+        raise ValueError("can only convert an array of size 1 to a Python scalar")
+
+
+def test_serialize_size_one_structured_array_keeps_field_names():
+    """回歸：size-1 rates 視窗須序列化為 [{...}] 而非扁平 [time, open, ...]。"""
+    from py_mt5_bridge.app import serialize
+
+    arr = _FakeStructArray([{"time": 100, "open": 1.1, "close": 1.2}],
+                           names=("time", "open", "close"))
+    assert serialize(arr) == [{"time": 100, "open": 1.1, "close": 1.2}]
+
+
+def test_serialize_multi_row_structured_array():
+    from py_mt5_bridge.app import serialize
+
+    arr = _FakeStructArray(
+        [{"time": 100, "open": 1.1}, {"time": 200, "open": 1.2}],
+        names=("time", "open"),
+    )
+    assert serialize(arr) == [{"time": 100, "open": 1.1}, {"time": 200, "open": 1.2}]
